@@ -114,6 +114,7 @@ export class ChessRoom extends Room {
   protected capturedBlack: CapturedPieceInfo[] = [];
 
   protected drawOfferBySessionId: string | null = null;
+  protected rematchRequestedBySessionId: string | null = null;
   protected winnerId: string | null = null;
   protected winnerSide: SideCode | null = null;
   protected endReason: string | null = null;
@@ -172,6 +173,71 @@ export class ChessRoom extends Room {
     this.onMessage("draw_response", (client, payload: { accept?: boolean }) => {
       this.handleDrawResponse(client, Boolean(payload?.accept));
     });
+
+    this.onMessage(
+      "quick_chat",
+      (client, payload: { id?: string; text?: string }) => {
+        const seat = this.seats.get(client.sessionId);
+        if (!seat) return;
+        const text = String(payload?.text || "").trim().slice(0, 48);
+        if (!text) return;
+        this.broadcast("quick_chat", {
+          id: String(payload?.id || ""),
+          text,
+          senderPlayerId: seat.playerId,
+          senderSessionId: client.sessionId,
+          senderSide: seat.side,
+          senderUsername: seat.username,
+          timestamp: Date.now(),
+        });
+      }
+    );
+
+    this.onMessage("rematch_request", (client) => {
+      if (this.status !== "finished" || this.seats.size < 2) return;
+      const seat = this.seats.get(client.sessionId);
+      if (!seat) return;
+      if (
+        this.rematchRequestedBySessionId &&
+        this.rematchRequestedBySessionId !== client.sessionId
+      ) {
+        this.rematchRequestedBySessionId = null;
+        this.startMatch();
+        for (const c of this.clients) {
+          c.send("rematch_started", this.buildStatePayload(c.sessionId));
+        }
+        return;
+      }
+      this.rematchRequestedBySessionId = client.sessionId;
+      this.broadcast(
+        "rematch_requested",
+        { byPlayerId: seat.playerId, byUsername: seat.username },
+        { except: client }
+      );
+    });
+
+    this.onMessage(
+      "rematch_response",
+      (client, payload: { accept?: boolean }) => {
+        if (this.status !== "finished" || !this.rematchRequestedBySessionId) {
+          return;
+        }
+        if (this.rematchRequestedBySessionId === client.sessionId) return;
+        this.rematchRequestedBySessionId = null;
+        if (payload?.accept) {
+          this.startMatch();
+          for (const c of this.clients) {
+            c.send("rematch_started", this.buildStatePayload(c.sessionId));
+          }
+        } else {
+          const seat = this.seats.get(client.sessionId);
+          this.broadcast("rematch_declined", {
+            byPlayerId: seat?.playerId ?? null,
+            byUsername: seat?.username ?? "Opponent",
+          });
+        }
+      }
+    );
   }
 
   onJoin(client: Client, options: ChessJoinOptions): void {

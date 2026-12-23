@@ -20,9 +20,15 @@ interface JsonSeat {
   colorPref: ColorPref;
   side: SideCode | null;
   connected: boolean;
+  readyAck: boolean;
   voluntaryLeave: boolean;
+  drawOffersUsed: number;
+  lastChatAt: number;
+  lastSeenAt: number;
   ws: WebSocket | null;
   disconnectTimer: ReturnType<typeof setTimeout> | null;
+  disconnectTickInterval: ReturnType<typeof setInterval> | null;
+  disconnectDeadlineMs: number | null;
 }
 
 interface JoinPlayerInput {
@@ -37,6 +43,9 @@ const VALID_TIME_CONTROLS = [3, 5, 10, 30];
 const VALID_ENTRY_FEES = [10, 50, 100, 250, 500];
 const PRIVATE_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const RECONNECT_GRACE_SECONDS = 45;
+const MAX_DRAW_OFFERS_PER_PLAYER = 3;
+const HEARTBEAT_STALE_MS = 10_000;
+const READY_HANDSHAKE_TIMEOUT_MS = 1_500;
 
 function randomToken(): string {
   return crypto.randomBytes(16).toString("hex");
@@ -83,7 +92,10 @@ class JsonChessRoom {
   readonly winPrize: number;
   readonly createdAt: number = Date.now();
 
-  status: "waiting" | "playing" | "finished" = "waiting";
+  status: "waiting" | "matching" | "playing" | "finished" = "waiting";
+  private matchId: string | null = null;
+  private matchStartedAt: number | null = null;
+
   private chess = new Chess();
   private seats: JsonSeat[] = [];
   private whiteSeat: JsonSeat | null = null;
@@ -93,6 +105,7 @@ class JsonChessRoom {
   private blackMs: number;
   private lastTickAt = 0;
   private clockInterval: ReturnType<typeof setInterval> | null = null;
+  private readyFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private cleanupTimer: ReturnType<typeof setTimeout> | null = null;
 
   private moveCount = 0;
@@ -103,6 +116,7 @@ class JsonChessRoom {
   private capturedBlack: CapturedPieceInfo[] = [];
 
   private drawOfferByToken: string | null = null;
+  private rematchRequestedByToken: string | null = null;
   private winnerId: string | null = null;
   private winnerSide: SideCode | null = null;
   private endReason: string | null = null;
@@ -125,12 +139,12 @@ class JsonChessRoom {
     this.blackMs = this.timeControlMinutes * 60 * 1000;
     this.onDisposeCallback = params.onDispose;
 
-    // Auto-dispose stale waiting room after 2.5 minutes if nobody joins
+    // Auto-dispose stale waiting room after 3.5 minutes if nobody joins
     this.cleanupTimer = setTimeout(() => {
       if (this.status === "waiting") {
         this.dispose();
       }
-    }, 150_000);
+    }, 210_000);
   }
 
   get seatCount(): number {
@@ -145,6 +159,10 @@ class JsonChessRoom {
     return this.seats.find(
       (s) => s.seatToken === token || s.reconnectToken === token
     );
+  }
+
+  private get anySeatDisconnected(): boolean {
+    return this.seats.some((s) => !s.connected);
   }
 
   addSeat(input: JoinPlayerInput): JsonSeat {
@@ -162,18 +180,94 @@ class JsonChessRoom {
       colorPref: input.colorPref,
       side: null,
       connected: false,
+      readyAck: false,
       voluntaryLeave: false,
+      drawOffersUsed: 0,
+      lastChatAt: 0,
+      lastSeenAt: Date.now(),
       ws: null,
       disconnectTimer: null,
+      disconnectTickInterval: null,
+      disconnectDeadlineMs: null,
     };
 
     this.seats.push(seat);
 
     if (this.seats.length === 2) {
-      this.startMatch();
+      this.prepareSyncedMatch();
     }
 
     return seat;
+  }
+
+  private prepareSyncedMatch(): void {
+    if (this.seats.length < 2 || this.status !== "waiting") return;
+    if (this.cleanupTimer) {
+      clearTimeout(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+
+    const assigned = assignPlayerSides(this.seats[0], this.seats[1]);
+    assigned.white.side = "w";
+    assigned.black.side = "b";
+    this.whiteSeat = assigned.white;
+    this.blackSeat = assigned.black;
+
+    this.matchId = `M_${this.roomId}_${randomToken().slice(0, 6).toUpperCase()}`;
+    this.status = "matching";
+
+    // Safety fallback so a slow client never stalls matchmaking indefinitely
+    this.readyFallbackTimer = setTimeout(() => {
+      if (this.status === "matching") {
+        this.finalizeSyncedMatchStart();
+      }
+    }, 5_000);
+  }
+
+  private triggerReadyHandshakeIfBothConnected(): void {
+    if (this.status !== "matching" || this.seats.length < 2) return;
+    const bothConnected = this.seats.every((s) => s.connected && s.ws !== null);
+    if (!bothConnected) return;
+
+    // Broadcast match_found with shared matchId & assigned colors so both clients ack match_ready
+    for (const seat of this.seats) {
+      this.sendToSeat(seat, "match_found", this.buildStatePayload(seat));
+    }
+
+    if (this.readyFallbackTimer) {
+      clearTimeout(this.readyFallbackTimer);
+    }
+    this.readyFallbackTimer = setTimeout(() => {
+      if (this.status === "matching") {
+        this.finalizeSyncedMatchStart();
+      }
+    }, READY_HANDSHAKE_TIMEOUT_MS);
+  }
+
+  private finalizeSyncedMatchStart(): void {
+    if (this.status !== "matching" || this.seats.length < 2) return;
+    if (this.readyFallbackTimer) {
+      clearTimeout(this.readyFallbackTimer);
+      this.readyFallbackTimer = null;
+    }
+
+    this.chess = new Chess();
+    this.status = "playing";
+    this.whiteMs = this.timeControlMinutes * 60 * 1000;
+    this.blackMs = this.timeControlMinutes * 60 * 1000;
+    this.matchStartedAt = Date.now();
+    this.lastTickAt = this.matchStartedAt;
+    this.moveCount = 0;
+    this.capturedWhite = [];
+    this.capturedBlack = [];
+    this.drawOfferByToken = null;
+
+    this.startClockLoop();
+
+    for (const seat of this.seats) {
+      seat.lastSeenAt = this.matchStartedAt;
+      this.sendToSeat(seat, "match_start", this.buildStatePayload(seat));
+    }
   }
 
   attachSocket(token: string, ws: WebSocket): boolean {
@@ -181,14 +275,11 @@ class JsonChessRoom {
     if (!seat) return false;
 
     const wasDisconnected =
-      this.status === "playing" && !seat.connected && seat.disconnectTimer !== null;
+      this.status === "playing" &&
+      (!seat.connected || seat.disconnectTimer !== null);
 
-    if (seat.disconnectTimer) {
-      clearTimeout(seat.disconnectTimer);
-      seat.disconnectTimer = null;
-    }
+    this.clearSeatDisconnectTimers(seat);
 
-    // Close any stale socket for this same seat cleanly
     if (seat.ws && seat.ws !== ws && seat.ws.readyState <= 1) {
       try {
         seat.ws.close(1000, "Replaced by newer connection");
@@ -200,10 +291,13 @@ class JsonChessRoom {
     seat.ws = ws;
     seat.connected = true;
     seat.voluntaryLeave = false;
+    seat.lastSeenAt = Date.now();
 
     ws.on("message", (rawData) => {
+      seat.lastSeenAt = Date.now();
       try {
-        const text = typeof rawData === "string" ? rawData : rawData.toString("utf8");
+        const text =
+          typeof rawData === "string" ? rawData : rawData.toString("utf8");
         const parsed = JSON.parse(text) as {
           type?: string;
           payload?: Record<string, unknown>;
@@ -226,19 +320,17 @@ class JsonChessRoom {
     });
 
     if (wasDisconnected) {
+      this.lastTickAt = Date.now();
       this.broadcastExcept(seat, "opponent_reconnected", {
         playerId: seat.playerId,
       });
     }
 
-    // Send immediate full snapshot (or match_start if already playing)
     if (this.status === "playing") {
       this.sendToSeat(seat, "match_start", this.buildStatePayload(seat));
-      // Also notify the other seat if they were waiting in the lobby
-      const other = this.otherSeat(seat);
-      if (other && other.ws && other.connected && this.moveCount === 0) {
-        this.sendToSeat(other, "match_start", this.buildStatePayload(other));
-      }
+    } else if (this.status === "matching") {
+      this.sendToSeat(seat, "room_state", this.buildStatePayload(seat));
+      this.triggerReadyHandshakeIfBothConnected();
     } else {
       this.sendToSeat(seat, "room_state", this.buildStatePayload(seat));
     }
@@ -246,34 +338,61 @@ class JsonChessRoom {
     return true;
   }
 
-  private startMatch(): void {
-    if (this.seats.length < 2) return;
-    if (this.cleanupTimer) {
-      clearTimeout(this.cleanupTimer);
-      this.cleanupTimer = null;
+  private clearSeatDisconnectTimers(seat: JsonSeat): void {
+    if (seat.disconnectTimer) {
+      clearTimeout(seat.disconnectTimer);
+      seat.disconnectTimer = null;
     }
-
-    const assigned = assignPlayerSides(this.seats[0], this.seats[1]);
-    assigned.white.side = "w";
-    assigned.black.side = "b";
-    this.whiteSeat = assigned.white;
-    this.blackSeat = assigned.black;
-
-    this.chess = new Chess();
-    this.status = "playing";
-    this.whiteMs = this.timeControlMinutes * 60 * 1000;
-    this.blackMs = this.timeControlMinutes * 60 * 1000;
-    this.lastTickAt = Date.now();
-    this.moveCount = 0;
-    this.capturedWhite = [];
-    this.capturedBlack = [];
-    this.drawOfferByToken = null;
-
-    this.startClockLoop();
-
-    for (const seat of this.seats) {
-      this.sendToSeat(seat, "match_start", this.buildStatePayload(seat));
+    if (seat.disconnectTickInterval) {
+      clearInterval(seat.disconnectTickInterval);
+      seat.disconnectTickInterval = null;
     }
+    seat.disconnectDeadlineMs = null;
+  }
+
+  private beginSeatDisconnectCountdown(seat: JsonSeat): void {
+    if (this.status !== "playing") return;
+    if (seat.disconnectTimer !== null) return; // already counting down
+
+    seat.connected = false;
+    const deadlineMs = Date.now() + RECONNECT_GRACE_SECONDS * 1000;
+    seat.disconnectDeadlineMs = deadlineMs;
+
+    this.broadcastExcept(seat, "opponent_disconnected", {
+      playerId: seat.playerId,
+      graceSeconds: RECONNECT_GRACE_SECONDS,
+      remainingSeconds: RECONNECT_GRACE_SECONDS,
+      deadlineMs,
+    });
+
+    // Live 1-second server countdown sync to waiting player
+    seat.disconnectTickInterval = setInterval(() => {
+      if (this.status !== "playing" || seat.connected) {
+        this.clearSeatDisconnectTimers(seat);
+        return;
+      }
+      const rem = Math.max(
+        0,
+        Math.ceil(((seat.disconnectDeadlineMs ?? Date.now()) - Date.now()) / 1000)
+      );
+      this.broadcastExcept(seat, "opponent_disconnected_tick", {
+        playerId: seat.playerId,
+        remainingSeconds: rem,
+      });
+    }, 1000);
+
+    seat.disconnectTimer = setTimeout(() => {
+      this.clearSeatDisconnectTimers(seat);
+      if (this.status === "playing" && !seat.connected && seat.side) {
+        const oppSide: SideCode = seat.side === "w" ? "b" : "w";
+        const opp = oppSide === "w" ? this.whiteSeat : this.blackSeat;
+        this.finishMatch(
+          opp?.playerId ?? null,
+          oppSide,
+          "Opponent Disconnected"
+        );
+      }
+    }, RECONNECT_GRACE_SECONDS * 1000);
   }
 
   private startClockLoop(): void {
@@ -286,6 +405,20 @@ class JsonChessRoom {
       }
 
       const now = Date.now();
+
+      // Detect stale silent network drops quickly via heartbeat timeout
+      for (const seat of this.seats) {
+        if (seat.connected && now - seat.lastSeenAt > HEARTBEAT_STALE_MS) {
+          this.beginSeatDisconnectCountdown(seat);
+        }
+      }
+
+      // Pause chess clocks while waiting for a disconnected player to rejoin
+      if (this.anySeatDisconnected) {
+        this.lastTickAt = now;
+        return;
+      }
+
       const elapsed = Math.max(0, now - this.lastTickAt);
       this.lastTickAt = now;
 
@@ -293,13 +426,13 @@ class JsonChessRoom {
       if (activeTurn === "w") {
         this.whiteMs = Math.max(0, this.whiteMs - elapsed);
         if (this.whiteMs <= 0) {
-          this.finishMatch(this.blackSeat?.playerId ?? null, "b", "Time's Up");
+          this.finishMatch(this.blackSeat?.playerId ?? null, "b", "Time Out");
           return;
         }
       } else {
         this.blackMs = Math.max(0, this.blackMs - elapsed);
         if (this.blackMs <= 0) {
-          this.finishMatch(this.whiteSeat?.playerId ?? null, "w", "Time's Up");
+          this.finishMatch(this.whiteSeat?.playerId ?? null, "w", "Time Out");
           return;
         }
       }
@@ -327,7 +460,30 @@ class JsonChessRoom {
   ): void {
     switch (type) {
       case "ping":
+        if (this.status === "playing" && !seat.connected) {
+          this.markSeatReconnected(seat);
+        }
         this.sendToSeat(seat, "pong", { t: Date.now() });
+        break;
+      case "match_ready":
+        seat.readyAck = true;
+        if (
+          this.status === "matching" &&
+          this.seats.length === 2 &&
+          this.seats.every((s) => s.readyAck)
+        ) {
+          this.finalizeSyncedMatchStart();
+        }
+        break;
+      case "client_paused":
+        if (this.status === "playing") {
+          this.beginSeatDisconnectCountdown(seat);
+        }
+        break;
+      case "client_resumed":
+        if (this.status === "playing") {
+          this.markSeatReconnected(seat);
+        }
         break;
       case "request_state":
         this.sendToSeat(seat, "room_state", this.buildStatePayload(seat));
@@ -344,6 +500,15 @@ class JsonChessRoom {
       case "draw_response":
         this.handleDrawResponse(seat, Boolean(payload.accept));
         break;
+      case "quick_chat":
+        this.handleQuickChat(seat, payload);
+        break;
+      case "rematch_request":
+        this.handleRematchRequest(seat);
+        break;
+      case "rematch_response":
+        this.handleRematchResponse(seat, Boolean(payload.accept));
+        break;
       case "leave":
         seat.voluntaryLeave = true;
         if (seat.ws && seat.ws.readyState <= 1) {
@@ -359,9 +524,153 @@ class JsonChessRoom {
     }
   }
 
+  private markSeatReconnected(seat: JsonSeat): void {
+    const wasDown = !seat.connected || seat.disconnectTimer !== null;
+    this.clearSeatDisconnectTimers(seat);
+    seat.connected = true;
+    seat.lastSeenAt = Date.now();
+    if (wasDown) {
+      this.lastTickAt = Date.now();
+      this.broadcastExcept(seat, "opponent_reconnected", {
+        playerId: seat.playerId,
+      });
+      this.sendToSeat(seat, "room_state", this.buildStatePayload(seat));
+    }
+  }
+
+  private handleQuickChat(
+    seat: JsonSeat,
+    payload: Record<string, unknown>
+  ): void {
+    if (this.status !== "playing" && this.status !== "finished") return;
+    const now = Date.now();
+    if (now - seat.lastChatAt < 1000) return; // gentle anti-spam cooldown
+
+    const text = String(payload.text || "").trim().slice(0, 48);
+    if (!text) return;
+
+    seat.lastChatAt = now;
+    this.broadcastAll("quick_chat", {
+      id: String(payload.id || ""),
+      text,
+      senderPlayerId: seat.playerId,
+      senderSessionId: seat.seatToken,
+      senderSide: seat.side,
+      senderUsername: seat.username,
+      timestamp: now,
+    });
+  }
+
+  private handleRematchRequest(seat: JsonSeat): void {
+    if (this.status !== "finished" || this.seats.length < 2) return;
+
+    const other = this.otherSeat(seat);
+    if (!other || !other.connected || !other.ws) {
+      this.sendToSeat(seat, "rematch_declined", {
+        byPlayerId: other?.playerId ?? null,
+        byUsername: other?.username ?? "Opponent",
+        reason: "Opponent left the room",
+      });
+      return;
+    }
+
+    // If opponent already requested rematch, start immediately!
+    if (
+      this.rematchRequestedByToken &&
+      this.rematchRequestedByToken !== seat.seatToken
+    ) {
+      this.startRematch();
+      return;
+    }
+
+    if (this.rematchRequestedByToken === seat.seatToken) return;
+    this.rematchRequestedByToken = seat.seatToken;
+
+    this.sendToSeat(other, "rematch_requested", {
+      byPlayerId: seat.playerId,
+      byUsername: seat.username,
+    });
+  }
+
+  private handleRematchResponse(seat: JsonSeat, accept: boolean): void {
+    if (this.status !== "finished") return;
+    if (!this.rematchRequestedByToken) return;
+    if (this.rematchRequestedByToken === seat.seatToken) return;
+
+    const requester = this.seats.find(
+      (s) => s.seatToken === this.rematchRequestedByToken
+    );
+    this.rematchRequestedByToken = null;
+
+    if (accept) {
+      this.startRematch();
+    } else {
+      this.broadcastAll("rematch_declined", {
+        byPlayerId: seat.playerId,
+        byUsername: seat.username,
+        requesterPlayerId: requester?.playerId ?? null,
+      });
+    }
+  }
+
+  private startRematch(): void {
+    if (this.seats.length < 2) return;
+    if (this.cleanupTimer) {
+      clearTimeout(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+
+    // Swap colors cleanly for fairness on rematch
+    const prevWhite = this.whiteSeat ?? this.seats[0];
+    const prevBlack = this.blackSeat ?? this.seats[1];
+    prevBlack.side = "w";
+    prevWhite.side = "b";
+    this.whiteSeat = prevBlack;
+    this.blackSeat = prevWhite;
+
+    this.chess = new Chess();
+    this.status = "playing";
+    this.matchId = `M_${this.roomId}_${randomToken().slice(0, 6).toUpperCase()}`;
+    this.matchStartedAt = Date.now();
+    this.lastTickAt = this.matchStartedAt;
+    this.whiteMs = this.timeControlMinutes * 60 * 1000;
+    this.blackMs = this.timeControlMinutes * 60 * 1000;
+    this.moveCount = 0;
+    this.lastMoveFrom = null;
+    this.lastMoveTo = null;
+    this.lastMovePromotion = null;
+    this.capturedWhite = [];
+    this.capturedBlack = [];
+    this.drawOfferByToken = null;
+    this.rematchRequestedByToken = null;
+    this.winnerId = null;
+    this.winnerSide = null;
+    this.endReason = null;
+
+    for (const s of this.seats) {
+      this.clearSeatDisconnectTimers(s);
+      s.drawOffersUsed = 0;
+      s.lastSeenAt = this.matchStartedAt;
+    }
+
+    this.startClockLoop();
+
+    for (const s of this.seats) {
+      this.sendToSeat(s, "rematch_started", this.buildStatePayload(s));
+    }
+  }
+
   private handleMove(seat: JsonSeat, payload: Record<string, unknown>): void {
     if (this.status !== "playing" || !seat.side) {
       this.sendToSeat(seat, "error", { message: "Match is not active." });
+      return;
+    }
+
+    // Lock board while opponent is disconnected & reconnecting
+    if (this.anySeatDisconnected) {
+      this.sendToSeat(seat, "error", {
+        message: "Waiting for opponent to reconnect.",
+      });
       return;
     }
 
@@ -466,7 +775,25 @@ class JsonChessRoom {
 
   private handleDrawOffer(seat: JsonSeat): void {
     if (this.status !== "playing" || this.drawOfferByToken) return;
+    if (seat.drawOffersUsed >= MAX_DRAW_OFFERS_PER_PLAYER) {
+      this.sendToSeat(seat, "error", {
+        message: "No draw offers remaining.",
+      });
+      return;
+    }
+
+    seat.drawOffersUsed += 1;
+    const remaining = Math.max(
+      0,
+      MAX_DRAW_OFFERS_PER_PLAYER - seat.drawOffersUsed
+    );
     this.drawOfferByToken = seat.seatToken;
+
+    this.sendToSeat(seat, "draw_offer_sent", {
+      remaining,
+      maxOffers: MAX_DRAW_OFFERS_PER_PLAYER,
+    });
+
     this.broadcastExcept(seat, "draw_offered", {
       byPlayerId: seat.playerId,
       byUsername: seat.username,
@@ -476,51 +803,58 @@ class JsonChessRoom {
   private handleDrawResponse(seat: JsonSeat, accept: boolean): void {
     if (this.status !== "playing" || !this.drawOfferByToken) return;
     if (this.drawOfferByToken === seat.seatToken) return;
+
+    const requester = this.seats.find(
+      (s) => s.seatToken === this.drawOfferByToken
+    );
     this.drawOfferByToken = null;
+
     if (accept) {
       this.finishMatch(null, null, "Draw Agreed");
     } else {
-      this.broadcastAll("draw_declined", {});
+      this.broadcastAll("draw_declined", {
+        byPlayerId: seat.playerId,
+        requesterPlayerId: requester?.playerId ?? null,
+      });
     }
   }
 
   private handleSocketClose(seat: JsonSeat): void {
     seat.connected = false;
 
-    if (this.status === "waiting") {
+    if (this.status === "waiting" || this.status === "matching") {
+      if (this.readyFallbackTimer) {
+        clearTimeout(this.readyFallbackTimer);
+        this.readyFallbackTimer = null;
+      }
       this.seats = this.seats.filter((s) => s !== seat);
       if (this.seats.length === 0) {
         this.dispose();
+      } else {
+        this.status = "waiting";
       }
       return;
     }
 
-    if (this.status === "finished") return;
+    if (this.status === "finished") {
+      if (this.rematchRequestedByToken) {
+        this.rematchRequestedByToken = null;
+        this.broadcastExcept(seat, "rematch_declined", {
+          byPlayerId: seat.playerId,
+          byUsername: seat.username,
+          reason: "Opponent left the room",
+        });
+      }
+      return;
+    }
 
     if (seat.voluntaryLeave) {
       this.handleResign(seat);
       return;
     }
 
-    // Unexpected drop -> 45-second reconnection grace window
-    this.broadcastExcept(seat, "opponent_disconnected", {
-      playerId: seat.playerId,
-      graceSeconds: RECONNECT_GRACE_SECONDS,
-    });
-
-    if (seat.disconnectTimer) clearTimeout(seat.disconnectTimer);
-    seat.disconnectTimer = setTimeout(() => {
-      seat.disconnectTimer = null;
-      if (this.status === "playing" && !seat.connected && seat.side) {
-        const oppSide: SideCode = seat.side === "w" ? "b" : "w";
-        const opp = oppSide === "w" ? this.whiteSeat : this.blackSeat;
-        this.finishMatch(
-          opp?.playerId ?? null,
-          oppSide,
-          "Opponent Disconnected"
-        );
-      }
-    }, RECONNECT_GRACE_SECONDS * 1000);
+    // Immediate disconnect countdown broadcast (45s grace window)
+    this.beginSeatDisconnectCountdown(seat);
   }
 
   private finishMatch(
@@ -528,14 +862,25 @@ class JsonChessRoom {
     winnerSide: SideCode | null,
     reason: string
   ): void {
-    if (this.status === "finished") return;
+    if (this.status === "finished") {
+      if (this.rematchRequestedByToken) {
+        this.rematchRequestedByToken = null;
+        this.broadcastExcept(seat, "rematch_declined", {
+          byPlayerId: seat.playerId,
+          byUsername: seat.username,
+          reason: "Opponent left the room",
+        });
+      }
+      return;
+    }
     this.status = "finished";
     this.stopClockLoop();
+    if (this.readyFallbackTimer) {
+      clearTimeout(this.readyFallbackTimer);
+      this.readyFallbackTimer = null;
+    }
     for (const s of this.seats) {
-      if (s.disconnectTimer) {
-        clearTimeout(s.disconnectTimer);
-        s.disconnectTimer = null;
-      }
+      this.clearSeatDisconnectTimers(s);
     }
 
     this.winnerId = winnerId;
@@ -544,6 +889,7 @@ class JsonChessRoom {
     this.drawOfferByToken = null;
 
     this.broadcastAll("match_over", {
+      matchId: this.matchId,
       winnerId,
       winnerSide,
       reason,
@@ -554,21 +900,21 @@ class JsonChessRoom {
       blackMs: this.blackMs,
     });
 
-    // Clean up finished room after 60 seconds
     this.cleanupTimer = setTimeout(() => this.dispose(), 60_000);
   }
 
   dispose(): void {
     this.stopClockLoop();
+    if (this.readyFallbackTimer) {
+      clearTimeout(this.readyFallbackTimer);
+      this.readyFallbackTimer = null;
+    }
     if (this.cleanupTimer) {
       clearTimeout(this.cleanupTimer);
       this.cleanupTimer = null;
     }
     for (const s of this.seats) {
-      if (s.disconnectTimer) {
-        clearTimeout(s.disconnectTimer);
-        s.disconnectTimer = null;
-      }
+      this.clearSeatDisconnectTimers(s);
       if (s.ws && s.ws.readyState <= 1) {
         try {
           s.ws.close(1000, "Room closed");
@@ -632,9 +978,16 @@ class JsonChessRoom {
     const drawOfferSeat = this.drawOfferByToken
       ? this.seats.find((s) => s.seatToken === this.drawOfferByToken)
       : null;
+    const opp = this.otherSeat(forSeat);
+    const oppRemSec =
+      opp && !opp.connected && opp.disconnectDeadlineMs
+        ? Math.max(0, Math.ceil((opp.disconnectDeadlineMs - Date.now()) / 1000))
+        : 0;
 
     return {
       roomId: this.roomId,
+      matchId: this.matchId ?? this.roomId,
+      matchStartedAt: this.matchStartedAt,
       isPrivate: this.isPrivate,
       status: this.status,
       timeControl: this.timeControlMinutes,
@@ -655,6 +1008,11 @@ class JsonChessRoom {
       white: this.serializeSeat(this.whiteSeat),
       black: this.serializeSeat(this.blackSeat),
       drawOfferByPlayerId: drawOfferSeat?.playerId ?? null,
+      myDrawOffersRemaining: Math.max(
+        0,
+        MAX_DRAW_OFFERS_PER_PLAYER - forSeat.drawOffersUsed
+      ),
+      opponentDisconnectRemainingSec: oppRemSec,
       winnerId: this.winnerId,
       winnerSide: this.winnerSide,
       endReason: this.endReason,
@@ -808,18 +1166,17 @@ export class JsonMatchManager {
     | { ok: true; data: Record<string, unknown> }
     | { ok: false; statusCode: number; error: string } {
     const token = String(body.reconnectToken || "").trim();
-    const sep = token.indexOf(":");
-    if (sep <= 0) {
-      return { ok: false, statusCode: 400, error: "Invalid reconnect token" };
+    if (!token) {
+      return { ok: false, statusCode: 400, error: "Missing reconnect token." };
     }
-    const roomId = token.slice(0, sep);
+    const roomId = token.split(":")[0];
     const room = this.rooms.get(roomId);
-    if (!room || room.status === "finished") {
-      return { ok: false, statusCode: 404, error: "Match session expired" };
+    if (!room) {
+      return { ok: false, statusCode: 404, error: "Match session expired." };
     }
     const seat = room.findSeatByToken(token);
     if (!seat) {
-      return { ok: false, statusCode: 404, error: "Seat not found" };
+      return { ok: false, statusCode: 404, error: "Seat not found." };
     }
     return {
       ok: true,
@@ -834,15 +1191,18 @@ export class JsonMatchManager {
 
   attachWebSocket(roomId: string, token: string, ws: WebSocket): void {
     const room = this.rooms.get(roomId);
-    if (!room) {
-      ws.send(JSON.stringify({ type: "error", payload: { message: "Room not found" } }));
+    if (!room || !room.attachSocket(token, ws)) {
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            payload: { message: "Room or session not found." },
+          })
+        );
+      } catch {
+        // ignore
+      }
       ws.close(4004, "Room not found");
-      return;
-    }
-    const ok = room.attachSocket(token, ws);
-    if (!ok) {
-      ws.send(JSON.stringify({ type: "error", payload: { message: "Invalid seat token" } }));
-      ws.close(4003, "Invalid seat token");
     }
   }
 }
