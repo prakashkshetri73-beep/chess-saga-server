@@ -96,11 +96,9 @@ const server = defineServer({
 
     app.post("/api/match/private/join", async (req, res) => {
       const body = await readJsonBody(req);
-      const result = jsonMatches.joinPrivate(body);
+      const result = jsonMatches.joinPrivate(body) as any;
       if (!result.ok) {
         res.status(result.statusCode).json({ error: result.error });
-		res.status((result as any).statusCode).json({ error: (result as any).error });
-		
         return;
       }
       res.status(200).json(result.data);
@@ -108,7 +106,7 @@ const server = defineServer({
 
     app.post("/api/match/reconnect", async (req, res) => {
       const body = await readJsonBody(req);
-      const result = jsonMatches.reconnect(body);
+      const result = jsonMatches.reconnect(body) as any;
       if (!result.ok) {
         res.status(result.statusCode).json({ error: result.error });
         return;
