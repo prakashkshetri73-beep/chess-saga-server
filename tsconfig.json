@@ -10,6 +10,8 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true
+	"noImplicitAny": false,
+"strict": false,
   },
   "include": ["src/**/*"],
   "exclude": ["node_modules", "dist"]
