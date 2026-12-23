@@ -99,6 +99,8 @@ const server = defineServer({
       const result = jsonMatches.joinPrivate(body);
       if (!result.ok) {
         res.status(result.statusCode).json({ error: result.error });
+		res.status((result as any).statusCode).json({ error: (result as any).error });
+		
         return;
       }
       res.status(200).json(result.data);
