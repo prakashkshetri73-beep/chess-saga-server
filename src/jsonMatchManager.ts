@@ -862,17 +862,7 @@ class JsonChessRoom {
     winnerSide: SideCode | null,
     reason: string
   ): void {
-    if (this.status === "finished") {
-      if (this.rematchRequestedByToken) {
-        this.rematchRequestedByToken = null;
-        this.broadcastExcept(seat, "rematch_declined", {
-          byPlayerId: seat.playerId,
-          byUsername: seat.username,
-          reason: "Opponent left the room",
-        });
-      }
-      return;
-    }
+    if (this.status === "finished") return;
     this.status = "finished";
     this.stopClockLoop();
     if (this.readyFallbackTimer) {
