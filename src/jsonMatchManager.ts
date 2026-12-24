@@ -61,7 +61,7 @@ function sanitizePlayerInput(body: Record<string, unknown>): JoinPlayerInput {
   return {
     playerId: String(body.playerId || `guest_${randomToken().slice(0, 8)}`),
     username: String(body.username || "Player").trim().slice(0, 20) || "Player",
-    avatarId: String(body.avatarId || "lena"),
+    avatarId: String(body.avatarId || "alexander"),
     countryCode: String(body.countryCode || "US").toUpperCase().slice(0, 4),
     colorPref: normalizeColorPref(body.colorPref),
   };
@@ -151,8 +151,32 @@ class JsonChessRoom {
     return this.seats.length;
   }
 
+  get hasConnectedSeat(): boolean {
+    return this.seats.some((s) => s.connected && s.ws !== null && s.ws.readyState === 1);
+  }
+
+  get isGhostWaitingRoom(): boolean {
+    return (
+      this.status === "waiting" &&
+      this.seats.length <= 1 &&
+      !this.hasConnectedSeat &&
+      Date.now() - this.createdAt > 15_000
+    );
+  }
+
   hasPlayerId(playerId: string): boolean {
     return this.seats.some((s) => s.playerId === playerId);
+  }
+
+  removeWaitingPlayer(playerId: string): boolean {
+    if (this.status !== "waiting") return false;
+    const before = this.seats.length;
+    this.seats = this.seats.filter((s) => s.playerId !== playerId);
+    if (this.seats.length === 0 && before > 0) {
+      this.dispose();
+      return true;
+    }
+    return this.seats.length !== before;
   }
 
   findSeatByToken(token: string): JsonSeat | undefined {
@@ -1042,7 +1066,21 @@ export class JsonMatchManager {
     const rawFee = Number(body.entryFee);
     const entryFee = VALID_ENTRY_FEES.includes(rawFee) ? rawFee : 10;
 
-    // Look for a waiting public room matching timeControl + entryFee
+    // 1. Prune ghost waiting rooms (unconnected > 15s) and clear any prior
+    // abandoned waiting seat owned by this same playerId so queues stay clean.
+    for (const room of Array.from(this.rooms.values())) {
+      if (!room.isPrivate && room.status === "waiting") {
+        if (room.isGhostWaitingRoom) {
+          room.dispose();
+        } else if (room.hasPlayerId(input.playerId)) {
+          room.removeWaitingPlayer(input.playerId);
+        }
+      }
+    }
+
+    // 2. Find an active waiting public room matching timeControl + entryFee.
+    // Prefer rooms with an already-connected WebSocket seat so two real players
+    // searching simultaneously always join the exact same room.
     let targetRoom: JsonChessRoom | null = null;
     for (const room of this.rooms.values()) {
       if (
@@ -1053,8 +1091,11 @@ export class JsonMatchManager {
         room.entryFee === entryFee &&
         !room.hasPlayerId(input.playerId)
       ) {
-        targetRoom = room;
-        break;
+        if (room.hasConnectedSeat) {
+          targetRoom = room;
+          break;
+        }
+        targetRoom ??= room;
       }
     }
 

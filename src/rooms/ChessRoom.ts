@@ -250,7 +250,7 @@ export class ChessRoom extends Room {
       sessionId: client.sessionId,
       playerId: String(options?.playerId || client.sessionId),
       username: String(options?.username || "Player").slice(0, 20),
-      avatarId: String(options?.avatarId || "lena"),
+      avatarId: String(options?.avatarId || "alexander"),
       countryCode: String(options?.countryCode || "US").toUpperCase(),
       colorPref: normalizeColorPref(options?.colorPref),
       side: null,
